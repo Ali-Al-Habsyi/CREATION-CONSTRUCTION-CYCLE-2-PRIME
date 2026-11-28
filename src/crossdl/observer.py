@@ -8,8 +8,8 @@ import torch
 from torch import Tensor, nn
 
 from .world import (
-    ACTION_COUNT,
     OBSERVATION_CHANNELS,
+    PATCH_RADIUS,
     PATCH_SIZE,
     FieldWorld,
     FloatArray,
@@ -27,8 +27,11 @@ class ObserverConfig:
     kernel_size: int = 3
     history: int = 4
     hidden_size: int = 32
+    dimensions: int = 2
 
     def __post_init__(self) -> None:
+        if self.dimensions not in (2, 3):
+            raise ValueError("The observer supports 2 or 3 spatial dimensions")
         if not self.channels or min(self.channels) < 1 or min(self.history, self.hidden_size) < 1:
             raise ValueError("An observer needs positive channel, history, and hidden sizes")
         if not 1 <= self.kernel_size <= PATCH_SIZE or self.kernel_size % 2 == 0:
@@ -41,30 +44,34 @@ class CrossDL(nn.Module):
     def __init__(self, config: ObserverConfig):
         super().__init__()
         self.config = config
+        self.patch_shape = (PATCH_SIZE,) * config.dimensions
+        self.center_index = (PATCH_RADIUS,) * config.dimensions
+        patch_cells = PATCH_SIZE ** config.dimensions
+        convolution = nn.Conv2d if config.dimensions == 2 else nn.Conv3d
         layers: list[nn.Module] = []
         inputs = OBSERVATION_CHANNELS
         for outputs in config.channels:
             layers.extend(
                 [
-                    nn.Conv2d(inputs, outputs, config.kernel_size, padding=config.kernel_size // 2),
+                    convolution(inputs, outputs, config.kernel_size, padding=config.kernel_size // 2),
                     nn.ReLU(),
                 ]
             )
             inputs = outputs
         layers.extend(
-            [nn.Flatten(), nn.Linear(inputs * PATCH_SIZE**2, config.hidden_size), nn.ReLU()]
+            [nn.Flatten(), nn.Linear(inputs * patch_cells, config.hidden_size), nn.ReLU()]
         )
         self.encoder = nn.Sequential(*layers)
         self.recurrent = nn.GRU(config.hidden_size, config.hidden_size, batch_first=True)
-        self.decoder = nn.Linear(config.hidden_size, PATCH_SIZE**2 + 1)
+        self.decoder = nn.Linear(config.hidden_size, patch_cells + 1)
 
     def forward(self, history: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        batch, steps, channels, height, width = history.shape
-        encoded = self.encoder(history.reshape(batch * steps, channels, height, width))
+        batch, steps = history.shape[:2]
+        encoded = self.encoder(history.flatten(0, 1))
         _, hidden = self.recurrent(encoded.reshape(batch, steps, -1))
         features = hidden[-1]
         output = self.decoder(features)
-        patch = output[:, :-1].reshape(batch, PATCH_SIZE, PATCH_SIZE)
+        patch = output[:, :-1].reshape(batch, *self.patch_shape)
         return patch, output[:, -1], features
 
 
@@ -95,7 +102,7 @@ def explore(config: WorldConfig, seeds: list[int]) -> list[list[SynchronizedFram
         actions = np.random.default_rng([seed, 1])
         episode = [SynchronizedFrame(world.observe(), world.target())]
         while not world.done:
-            observation = world.step(int(actions.integers(ACTION_COUNT)))
+            observation = world.step(int(actions.integers(config.action_count)))
             episode.append(SynchronizedFrame(observation, world.target()))
         episodes.append(episode)
     return episodes
@@ -124,7 +131,8 @@ def generation_losses(
     patch: Tensor, future: Tensor, target: Tensor, mask: Tensor, next_center: Tensor
 ) -> tuple[Tensor, Tensor]:
     error = torch.where(mask.bool(), (patch - target).square(), 0)
-    patch_mse = error.sum(dim=(-2, -1)) / mask.sum(dim=(-2, -1))
+    spatial_axes = tuple(range(1 - patch.ndim, 0))
+    patch_mse = error.sum(dim=spatial_axes) / mask.sum(dim=spatial_axes)
     return patch_mse, (future - next_center).square()
 
 

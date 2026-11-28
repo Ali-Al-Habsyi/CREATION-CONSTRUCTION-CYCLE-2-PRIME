@@ -67,7 +67,10 @@ def run_experiment(seed: int = 7, config: ExperimentConfig = ExperimentConfig())
     finalists = []
     for stage in ("initial", "expansion"):
         if stage == "initial":
-            candidates = [ObserverConfig(channels=(8,), history=history) for history in (1, 4)]
+            candidates = [
+                ObserverConfig(channels=(8,), history=history, dimensions=config.world.dimensions)
+                for history in (1, 4)
+            ]
         else:
             candidates = [
                 replace(observer.config, channels=observer.config.channels + (12,), kernel_size=kernel)
@@ -107,10 +110,19 @@ def run_experiment(seed: int = 7, config: ExperimentConfig = ExperimentConfig())
         policy, observer, config.world, reference_reward, test_seeds, record_trajectory=True
     )
     baselines = {}
+    trajectories = {"trajectory": trajectory}
     for baseline in ("random", "stationary_wide", "stationary_focused"):
-        baselines[baseline], _ = evaluate_walker(
-            baseline, observer, config.world, reference_reward, test_seeds
+        record_baseline = config.world.dimensions == 3 and baseline == "random"
+        baselines[baseline], baseline_path = evaluate_walker(
+            baseline,
+            observer,
+            config.world,
+            reference_reward,
+            test_seeds,
+            record_trajectory=record_baseline,
         )
+        if record_baseline:
+            trajectories["random_trajectory"] = baseline_path
 
     star = StarSystem(
         star_data(observer, config.world, train_seeds), epochs=config.star_epochs, seed=star_seed
@@ -130,7 +142,7 @@ def run_experiment(seed: int = 7, config: ExperimentConfig = ExperimentConfig())
             "validation": policy_trials,
             "held_out": {"ppo": learned_score, **baselines},
             "trajectory_seed": test_seeds[0],
-            "trajectory": trajectory,
+            **trajectories,
         },
         "star_system": {
             "directed_links": len(star.links),

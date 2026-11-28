@@ -7,7 +7,7 @@ import torch
 from torch import Tensor, nn
 
 from .observer import CrossDL, ObservationHistory
-from .world import ACTION_COUNT, PATCH_RADIUS, FieldWorld, Lens, WorldConfig
+from .world import FieldWorld, Lens, WorldConfig
 
 INQUIRY_ROUTES = (
     ("D1", "D5"),
@@ -21,6 +21,8 @@ INQUIRY_ROUTES = (
 def star_data(observer: CrossDL, config: WorldConfig, seeds: list[int]) -> dict[str, Tensor]:
     """Collect all five domains at the same episode, tick, and position."""
     rows: dict[str, list[Tensor]] = {f"D{node}": [] for node in range(1, 6)}
+    center_index = observer.center_index
+    coordinate_scale = config.size - 1
     for seed in seeds:
         world = FieldWorld(config, seed)
         actions = np.random.default_rng([seed, 4])
@@ -30,23 +32,16 @@ def star_data(observer: CrossDL, config: WorldConfig, seeds: list[int]) -> dict[
             for node, lens in (("D1", Lens.WIDE), ("D2", Lens.FOCUSED)):
                 pixels = world.observe(lens).pixels
                 rows[node].append(torch.from_numpy(pixels[:2].flatten()))
-            row, column = observation.position
-            rows["D3"].append(
-                torch.tensor(
-                    [row / (config.size - 1), column / (config.size - 1), world.tick / config.horizon]
-                )
-            )
+            coordinates = [coordinate / coordinate_scale for coordinate in observation.position]
+            rows["D3"].append(torch.tensor([*coordinates, world.tick / config.horizon]))
             patch, forecast, features = observer(history.append(observation).unsqueeze(0))
-            rows["D4"].append(
-                torch.cat((features[0], patch[:, PATCH_RADIUS, PATCH_RADIUS], forecast))
-            )
+            center = patch[(slice(None), *center_index)]
+            rows["D4"].append(torch.cat((features[0], center, forecast)))
             target = world.target()
-            rows["D5"].append(
-                torch.tensor([target.patch[PATCH_RADIUS, PATCH_RADIUS], target.next_center])
-            )
+            rows["D5"].append(torch.tensor([target.patch[center_index], target.next_center]))
             if world.done:
                 break
-            observation = world.step(int(actions.integers(ACTION_COUNT)))
+            observation = world.step(int(actions.integers(config.action_count)))
     return {node: torch.stack(data) for node, data in rows.items()}
 
 
