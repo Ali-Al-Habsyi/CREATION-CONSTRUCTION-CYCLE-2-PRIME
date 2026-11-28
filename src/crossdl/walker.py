@@ -10,7 +10,6 @@ from torch.distributions import Categorical
 from .observer import FORECAST_WEIGHT, CrossDL, ObservationHistory, generation_losses
 from .world import (
     ACTION_COUNT,
-    PATCH_RADIUS,
     FieldWorld,
     Lens,
     Observation,
@@ -44,12 +43,12 @@ class RewardConfig:
 class WalkerDRL(nn.Module):
     """A discrete actor-critic whose input comes from the CrossDL observer."""
 
-    def __init__(self, feature_count: int):
+    def __init__(self, feature_count: int, action_count: int = ACTION_COUNT):
         super().__init__()
         self.trunk = nn.Sequential(
             nn.Linear(feature_count, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh()
         )
-        self.actor = nn.Linear(64, ACTION_COUNT)
+        self.actor = nn.Linear(64, action_count)
         self.critic = nn.Linear(64, 1)
 
     def forward(self, features: Tensor) -> tuple[Categorical, Tensor]:
@@ -73,6 +72,8 @@ class Assessment:
 
 class WalkerEpisode:
     def __init__(self, observer: CrossDL, config: WorldConfig, seed: int):
+        if observer.config.dimensions != config.dimensions:
+            raise ValueError("The observer and world must have the same spatial dimensions")
         self.observer = observer
         self.world = FieldWorld(config, seed)
         self.history = ObservationHistory(observer.config.history)
@@ -87,7 +88,7 @@ class WalkerEpisode:
     def _assess(self, observation: Observation) -> Assessment:
         history = self.history.append(observation)
         patch, forecast, latent = self.observer(history.unsqueeze(0))
-        center = patch[:, PATCH_RADIUS, PATCH_RADIUS]
+        center = patch[(slice(None), *self.observer.center_index)]
         features = torch.cat((latent, center[:, None], forecast[:, None]), dim=-1)
         target = self.world.target()
         # Simulator labels score the action. The policy input is built entirely from vision.
@@ -165,7 +166,7 @@ def fit_walker(
         raise ValueError("PPO needs positive update and episode counts")
     torch.manual_seed(seed)
     scenario_rng = np.random.default_rng([seed, 2])
-    policy = WalkerDRL(observer.config.hidden_size + 2)
+    policy = WalkerDRL(observer.config.hidden_size + 2, config.action_count)
     optimizer = torch.optim.Adam(policy.parameters(), lr=0.001)
     for _ in range(updates):
         seeds = scenario_rng.integers(0, 2**32, size=episodes_per_update).tolist()
@@ -230,6 +231,9 @@ def evaluate_walker(
         ("patch_mse", "forecast_mse", "loss", "mean_return", "move_fraction", "focus_fraction"),
         0.0,
     )
+    is_volumetric = config.dimensions == 3
+    if is_volumetric:
+        totals["depth_move_fraction"] = 0.0
     trajectory = []
     for index, seed in enumerate(seeds):
         episode = WalkerEpisode(observer, config, seed)
@@ -242,9 +246,10 @@ def evaluate_walker(
                 distribution, _ = policy(episode.current.features)
                 action = int(distribution.logits.argmax())
             elif policy == "random":
-                action = int(action_rng.integers(ACTION_COUNT))
+                action = int(action_rng.integers(config.action_count))
             else:
                 action = fixed_actions[policy]
+            previous_position = episode.current.observation.position
             step_reward = episode.step(action, reward)
             motion, lens = divmod(action, len(Lens))
             totals["mean_return"] += step_reward
@@ -253,6 +258,10 @@ def evaluate_walker(
             totals["loss"] += episode.current.loss
             totals["move_fraction"] += bool(motion)
             totals["focus_fraction"] += lens == Lens.FOCUSED
+            if is_volumetric:
+                totals["depth_move_fraction"] += (
+                    previous_position[0] != episode.current.observation.position[0]
+                )
             if recording:
                 trajectory.append(_trajectory_entry(episode.current, action, step_reward))
     metrics = {key: total / (len(seeds) * config.horizon) for key, total in totals.items()}
